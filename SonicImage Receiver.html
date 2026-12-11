@@ -1,0 +1,187 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>SonicImage Receiver</title>
+<meta name="claude:search" content="SonicImage Receiver listens through the microphone, decodes 8-FSK acoustic packets from the SonicImage Sender (protocol SIP-1), checks CRC-16 per packet, shows received and missing packets, and rebuilds the image for download. Similar to acoustic modem or data-over-sound receivers.">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<style>
+:root{--bg:#07090f;--panel:#0e1320;--line:#1c2438;--tx:#e6ecff;--mut:#7d89a8;--a:#38e8c6;--b:#6c7bff;--warn:#ffb454;--bad:#ff6b7a;color-scheme:dark;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+html{scroll-padding-top:env(safe-area-inset-top,0px)}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--tx);font:15px/1.5 "Segoe UI",system-ui,sans-serif}
+main{max-width:860px;margin:0 auto;padding:20px 16px 60px}
+h1{font:600 28px/1.1 "Trebuchet MS","Segoe UI",sans-serif;margin:8px 0 4px;letter-spacing:-.5px}
+h1 span{color:var(--a)}
+.sub{color:var(--mut);margin:0 0 18px}
+canvas{width:100%;height:110px;display:block;border-radius:14px;background:var(--panel);border:1px solid var(--line)}
+section{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:16px;margin:14px 0}
+h2{font-size:16px;margin:0 0 10px}
+.row{display:flex;flex-wrap:wrap;gap:12px;align-items:end}
+label{display:flex;flex-direction:column;font-size:12px;color:var(--mut);gap:4px}
+input[type=number]{background:#0a0f1a;color:var(--tx);border:1px solid var(--line);border-radius:8px;padding:8px;font:inherit;width:110px}
+button,a.btn{background:linear-gradient(135deg,var(--a),var(--b));color:#04110e;border:0;border-radius:10px;padding:10px 16px;font:600 14px inherit;cursor:pointer;text-decoration:none;display:inline-block}
+button.g{background:#18213a;color:var(--tx);border:1px solid #2a3552}
+button:disabled{opacity:.35;cursor:not-allowed}
+button:focus-visible,input:focus-visible,a:focus-visible{outline:2px solid var(--a);outline-offset:2px}
+#status{margin-top:12px;color:var(--a)}
+#status.err{color:var(--bad)}
+.stats{display:flex;flex-wrap:wrap;gap:6px 22px;font-size:13px;color:var(--mut);margin-top:10px}
+.stats b{color:var(--tx);font-weight:600}
+.bar{height:8px;background:#0a0f1a;border-radius:6px;overflow:hidden;margin-top:12px}
+.bar i{display:block;height:100%;width:0;background:linear-gradient(90deg,var(--a),var(--b))}
+#grid{display:flex;flex-wrap:wrap;gap:3px;margin-top:10px}
+#grid i{width:12px;height:12px;border-radius:3px;background:#1a2238}
+#grid i.ok{background:var(--a)}
+#miss{margin-top:10px;font-size:13px;color:var(--warn);word-break:break-word}
+#out{display:none;text-align:center}
+#out img{max-width:100%;max-height:360px;border-radius:10px;border:1px solid var(--line);margin-bottom:12px;background:#fff}
+.warn{color:var(--warn);font-size:13px;margin:6px 0}
+dl{margin:0 0 10px;display:grid;grid-template-columns:auto 1fr;gap:2px 12px;font-size:13px;text-align:left}
+dt{color:var(--mut)}dd{margin:0;word-break:break-all}
+@media(max-width:520px){h1{font-size:23px}}
+</style>
+</head>
+<body>
+<main>
+<h1>Sonic<span>Image</span> Receiver</h1>
+<p class="sub">Listens for a SonicImage transmission (protocol SIP-1) and rebuilds the picture. Audio is processed on this device only.</p>
+<canvas id="vis" aria-label="Tone levels"></canvas>
+
+<section>
+<h2>Listen</h2>
+<div class="row">
+<label>Base frequency (Hz)<input id="base" type="number" value="1800" min="800" max="5000" step="50"></label>
+<button id="go">Listen</button><button id="stop" class="g" disabled>Stop</button><button id="new" class="g">New session</button>
+</div>
+<div id="status">Press Listen, then start the transmission on the sender. Keep the phones 10–30 cm apart in a quiet room.</div>
+<div class="stats"><span>Packets <b id="cOk">0/–</b></span><span>Corrupted <b id="cErr">0</b></span><span>Duplicates <b id="cDup">0</b></span><span>Other sessions ignored <b id="cIgn">0</b></span><span>Transmission ID <b id="cTx">–</b></span></div>
+<div class="bar"><i id="fill"></i></div>
+<div id="grid"></div>
+<div id="miss"></div>
+</section>
+
+<section id="out">
+<h2>Received image</h2>
+<img id="img" alt="Reconstructed image">
+<dl><dt>Name</dt><dd id="oName"></dd><dt>Type</dt><dd id="oType"></dd><dt>Size</dt><dd id="oSize"></dd><dt>CRC-32</dt><dd id="oCrc"></dd></dl>
+<div id="oWarn" class="warn"></div>
+<a id="dl" class="btn">Download image</a>
+</section>
+</main>
+<script>
+"use strict";
+// SIP-1 constants (must match the sender)
+const SYM=0.02,STEP=300,EXP=[0,7,0,7,0,7,0,7,3,5,1,6,2,4],THR=0.6;
+const $=id=>document.getElementById(id);
+
+function crc16(d){let c=0xFFFF;for(const b of d){c^=b<<8;for(let i=0;i<8;i++)c=c&0x8000?((c<<1)^0x1021)&0xFFFF:(c<<1)&0xFFFF}return c}
+const T32=(()=>{const t=new Uint32Array(256);for(let n=0;n<256;n++){let c=n;for(let k=0;k<8;k++)c=c&1?0xEDB88320^(c>>>1):c>>>1;t[n]=c>>>0}return t})();
+function crc32(d){let c=0xFFFFFFFF;for(const b of d)c=T32[(c^b)&255]^(c>>>8);return(c^0xFFFFFFFF)>>>0}
+function unwhiten(a){let s=0xA5;return a.map(b=>{s^=(s<<3)&255;s^=s>>5;s^=(s<<1)&255;return b^s})}
+
+let ctx,stream,node,sr,sps,coef=[],buf=new Float32Array(0),len=0,off=0,pw=new Map(),nextG=0,hg=0,mode="hunt",g0=0,nsym=0,flen=0,on=false,lastP=new Array(8).fill(0),sess;
+const gs=g=>Math.round(g*sps/4);          // start sample of grid window g (quarter-symbol grid)
+const sy=j=>g0+4*(14+j);                   // grid index of body symbol j
+function newSession(){sess={tx:null,total:0,pk:new Map(),meta:null,errs:0,dups:0,ign:0,done:false};$("out").style.display="none";ui()}
+
+function gz(s){const r=[];let tot=0;
+  for(let k=0;k<8;k++){const c=coef[k];let a=0,b=0;for(let i=s,e=s+sps;i<e;i++){const t=buf[i]+c*a-b;b=a;a=t}
+    const p=a*a+b*b-c*a*b;r.push(p);tot+=p}
+  r.tot=tot;return r}
+function score(g){let s=0;for(let i=0;i<14;i++){const p=pw.get(g+4*i);if(p&&p.tot>0)s+=p[EXP[i]]/p.tot}return s/14}
+function symBytes(n){let acc=0,nb=0;const out=[];
+  for(let j=0;j<n;j++){const p=pw.get(sy(j));let k=0;for(let t=1;t<8;t++)if(p[t]>p[k])k=t;
+    acc=(acc<<3)|k;nb+=3;while(nb>=8){out.push((acc>>(nb-8))&255);nb-=8;acc&=(1<<nb)-1}}
+  return Uint8Array.from(out)}
+
+function process(){
+  while(gs(nextG)+sps<=off+len){pw.set(nextG,gz(gs(nextG)-off));lastP=pw.get(nextG);nextG++}
+  for(;;){
+    if(mode==="hunt"){
+      if(hg+56>=nextG)break;
+      if(score(hg)>THR){let b=hg,bs=0;for(let d=0;d<=4;d++){const s=score(hg+d);if(s>bs){bs=s;b=hg+d}}
+        g0=b;mode="frame";nsym=0;status("Packet detected, decoding…")}
+      else hg++;
+    }else{
+      if(!nsym){
+        if(sy(21)>=nextG)break;
+        const L=unwhiten(symBytes(22))[7];
+        if(L>160){mode="hunt";hg=g0+4;continue}
+        flen=10+L;nsym=Math.ceil(flen*8/3);
+      }
+      if(sy(nsym-1)>=nextG)break;
+      const f=unwhiten(symBytes(nsym)).subarray(0,flen);
+      const ok=((f[flen-2]<<8)|f[flen-1])===crc16(f.subarray(0,flen-2));
+      if(ok){handle(f);hg=sy(nsym)}else{sess.errs++;status("A packet failed its checksum and was dropped.");ui();hg=g0+56}
+      mode="hunt";
+    }
+  }
+  const minG=mode==="hunt"?hg:g0,drop=gs(minG)-off;
+  if(drop>sr*2){buf.copyWithin(0,drop,len);len-=drop;off+=drop;for(const k of [...pw.keys()])if(k<minG)pw.delete(k)}
+}
+
+function handle(f){
+  const type=f[0],tx=(f[1]<<8)|f[2],seq=(f[3]<<8)|f[4],total=(f[5]<<8)|f[6],pay=f.slice(8,f.length-2);
+  if(type!==1&&type!==2||seq>=total)return;
+  if(sess.tx===null){sess.tx=tx;sess.total=total}
+  else if(tx!==sess.tx||total!==sess.total){sess.ign++;ui();return}
+  if(sess.pk.has(seq)){sess.dups++}
+  else{sess.pk.set(seq,pay);
+    if(type===1&&seq===0){const dv=new DataView(pay.buffer,pay.byteOffset,pay.length),m=pay[8],dec=new TextDecoder();
+      sess.meta={size:dv.getUint32(0),crc:dv.getUint32(4),mime:dec.decode(pay.subarray(9,9+m)),name:dec.decode(pay.subarray(9+m))}}}
+  status("Received packet "+seq+" of "+(total-1));ui();finish()}
+
+function finish(){
+  if(sess.done||!sess.meta||sess.pk.size<sess.total)return;
+  const parts=[];for(let i=1;i<sess.total;i++)parts.push(sess.pk.get(i));
+  const all=new Uint8Array(parts.reduce((n,p)=>n+p.length,0));let o=0;for(const p of parts){all.set(p,o);o+=p.length}
+  const data=all.subarray(0,sess.meta.size),c=crc32(data),good=c===sess.meta.crc;
+  sess.done=true;const url=URL.createObjectURL(new Blob([data],{type:sess.meta.mime}));
+  $("img").src=url;$("dl").href=url;$("dl").download=sess.meta.name;
+  $("oName").textContent=sess.meta.name;$("oType").textContent=sess.meta.mime;$("oSize").textContent=data.length+" bytes";
+  $("oCrc").textContent=c.toString(16).padStart(8,"0")+(good?" (matches)":" (expected "+sess.meta.crc.toString(16).padStart(8,"0")+")");
+  $("oWarn").textContent=good?"":"The file checksum does not match, so the image may be damaged. Ask the sender for another round.";
+  $("out").style.display="block";status(good?"Transmission complete. Image verified.":"All packets received, but the file checksum failed.");
+  $("out").scrollIntoView({behavior:"smooth"})}
+
+function ui(){
+  const t=sess.total;$("cOk").textContent=sess.pk.size+"/"+(t||"–");$("cErr").textContent=sess.errs;$("cDup").textContent=sess.dups;
+  $("cIgn").textContent=sess.ign;$("cTx").textContent=sess.tx===null?"–":sess.tx.toString(16).padStart(4,"0");
+  $("fill").style.width=(t?sess.pk.size/t*100:0)+"%";
+  let h="",miss=[],s=-1;
+  for(let i=0;i<=t;i++){const has=i<t&&sess.pk.has(i);if(i<t)h+='<i class="'+(has?"ok":"")+'" title="'+i+'"></i>';
+    if(i<t&&!has){if(s<0)s=i}else if(s>=0){miss.push(s===i-1?""+s:s+"–"+(i-1));s=-1}}
+  $("grid").innerHTML=h;
+  $("miss").textContent=t&&miss.length?"Missing packets: "+miss.join(", ")+". Ask the sender to replay these packets.":""}
+function status(m,err){$("status").textContent=m;$("status").className=err?"err":""}
+
+async function start(){
+  try{stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}})}
+  catch(e){return status("Microphone access was blocked. Allow it in your browser settings, or open this page in its own tab.",true)}
+  ctx=new(window.AudioContext||window.webkitAudioContext)();await ctx.resume();sr=ctx.sampleRate;sps=Math.round(sr*SYM);
+  const base=+$("base").value;coef=[];for(let k=0;k<8;k++)coef.push(2*Math.cos(2*Math.PI*(base+k*STEP)/sr));
+  buf=new Float32Array(sr*30);len=0;off=0;pw=new Map();nextG=0;hg=0;mode="hunt";nsym=0;
+  const src=ctx.createMediaStreamSource(stream);node=ctx.createScriptProcessor(4096,1,1);
+  node.onaudioprocess=e=>{if(!on)return;const x=e.inputBuffer.getChannelData(0);
+    if(len+x.length>buf.length){const nb=new Float32Array(buf.length*2);nb.set(buf.subarray(0,len));buf=nb}
+    buf.set(x,len);len+=x.length;process()};
+  src.connect(node);node.connect(ctx.destination);on=true;
+  $("go").disabled=true;$("stop").disabled=false;$("base").disabled=true;status("Listening… waiting for a transmission.")}
+function stop(){on=false;if(node)node.disconnect();if(stream)stream.getTracks().forEach(t=>t.stop());if(ctx)ctx.close();
+  $("go").disabled=false;$("stop").disabled=true;$("base").disabled=false;if(!sess.done)status("Stopped. Press Listen to continue this session.")}
+$("go").onclick=start;$("stop").onclick=stop;$("new").onclick=()=>{newSession();status(on?"New session. Listening…":"New session. Press Listen.")};
+
+// Tone-level bars
+const cv=$("vis"),g2=cv.getContext("2d");
+(function draw(){const w=cv.clientWidth,h=cv.clientHeight,d=devicePixelRatio||1;if(cv.width!==w*d){cv.width=w*d;cv.height=h*d}
+  g2.setTransform(d,0,0,d,0,0);g2.clearRect(0,0,w,h);
+  const m=Math.max(1e-9,...lastP),bw=w/8;
+  for(let k=0;k<8;k++){const v=on?Math.sqrt(lastP[k]/m)*(Math.min(1,Math.sqrt(m)/30)):0,bh=Math.max(3,v*(h-24));
+    const gr=g2.createLinearGradient(0,h,0,0);gr.addColorStop(0,"#38e8c6");gr.addColorStop(1,"#6c7bff");g2.fillStyle=gr;
+    g2.fillRect(k*bw+bw*.2,h-bh-4,bw*.6,bh)}
+  requestAnimationFrame(draw)})();
+newSession();
+</script>
+</body>
+</html>
